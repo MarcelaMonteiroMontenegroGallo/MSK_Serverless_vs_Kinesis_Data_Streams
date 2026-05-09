@@ -1,0 +1,856 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Capivara Capital - Comparativo MSK Serverless vs Kinesis Data Streams.
+  Stack principal da demo: Producer ECS Fargate lendo Finnhub WebSocket e publicando
+  em MSK Serverless e Kinesis Data Streams, com consumers Lambda gravando no
+  OpenSearch Serverless. Nao inclui Lambda fake generator separada.
+  CUSTO ESTIMADO ~USD 4 para teste de 2 horas. DELETE LOGO APOS VALIDAR.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: capivara-capital
+    Description: Prefixo dos recursos
+
+  FinnhubApiKey:
+    Type: String
+    NoEcho: true
+    Description: >
+      API key gratuita do Finnhub (cadastre em https://finnhub.io/register).
+      Usada pelo Producer ECS Fargate para subscrever ao WebSocket.
+
+  TickersToTrack:
+    Type: String
+    Default: "AAPL,MSFT,NVDA,TSLA,AMZN"
+    Description: Tickers com alto volume para demo em tempo real (troque por PBR,VALE,ITUB,BBD,ABEV se quiser ADRs brasileiros)
+
+Resources:
+
+  # ──────────────────────────────────────────────────────────────
+  # Networking - VPC dedicada (MSK Serverless EXIGE VPC)
+  # ──────────────────────────────────────────────────────────────
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.40.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-igw'
+
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # 2 subnets privadas em AZs diferentes (MSK Serverless exige >= 2 AZs)
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.0.0/20
+      AvailabilityZone: !Select [0, !GetAZs '']
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.16.0/20
+      AvailabilityZone: !Select [1, !GetAZs '']
+
+  # 1 subnet publica para o NAT Gateway (1 so para reduzir custo na demo)
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.32.0/20
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwAttach
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetA
+
+  PrivateAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetB
+
+  # ──────────────────────────────────────────────────────────────
+  # Security Groups
+  # ──────────────────────────────────────────────────────────────
+
+  MskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG do MSK Serverless
+      VpcId: !Ref Vpc
+
+  ClientSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG dos clientes (Producer ECS, Lambda consumers)
+      VpcId: !Ref Vpc
+
+  # MSK aceita conexao na porta 9098 (IAM auth) so do client SG
+  MskIngressFromClients:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MskSecurityGroup
+      IpProtocol: tcp
+      FromPort: 9098
+      ToPort: 9098
+      SourceSecurityGroupId: !Ref ClientSecurityGroup
+
+  # ──────────────────────────────────────────────────────────────
+  # Secrets Manager - guarda a Finnhub API Key
+  # ──────────────────────────────────────────────────────────────
+
+  FinnhubSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ProjectName}/finnhub-api-key'
+      SecretString: !Sub '{"api_key":"${FinnhubApiKey}"}'
+
+  # ──────────────────────────────────────────────────────────────
+  # MSK Serverless - cluster Kafka gerenciado, IAM auth
+  # ──────────────────────────────────────────────────────────────
+
+  MskCluster:
+    Type: AWS::MSK::ServerlessCluster
+    Properties:
+      ClusterName: !Sub '${ProjectName}-msk'
+      ClientAuthentication:
+        Sasl:
+          Iam:
+            Enabled: true
+      VpcConfigs:
+        - SubnetIds:
+            - !Ref PrivateSubnetA
+            - !Ref PrivateSubnetB
+          SecurityGroups:
+            - !Ref MskSecurityGroup
+
+  # ──────────────────────────────────────────────────────────────
+  # Kinesis Data Stream - on-demand mode (sem capacity planning)
+  # ──────────────────────────────────────────────────────────────
+
+  KinesisStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub '${ProjectName}-kinesis'
+      StreamModeDetails:
+        StreamMode: ON_DEMAND
+      RetentionPeriodHours: 24
+
+  # ──────────────────────────────────────────────────────────────
+  # OpenSearch Serverless - colecao + 3 policies obrigatorias
+  # ──────────────────────────────────────────────────────────────
+
+  # 1. Encryption Policy - exigida ANTES de criar a Collection
+  OpenSearchEncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-encryption'
+      Type: encryption
+      Policy: !Sub |
+        {
+          "Rules": [
+            {
+              "Resource": ["collection/${ProjectName}-trades"],
+              "ResourceType": "collection"
+            }
+          ],
+          "AWSOwnedKey": true
+        }
+
+  # 2. Network Policy - permite acesso publico (pra simplificar a demo)
+  # Em producao real, troque para VPC-only
+  OpenSearchNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-network'
+      Type: network
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "Resource": ["collection/${ProjectName}-trades"],
+                "ResourceType": "dashboard"
+              },
+              {
+                "Resource": ["collection/${ProjectName}-trades"],
+                "ResourceType": "collection"
+              }
+            ],
+            "AllowFromPublic": true
+          }
+        ]
+
+  # 3. Data Access Policy - quem pode ler/escrever
+  OpenSearchAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-access'
+      Type: data
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "Resource": ["collection/${ProjectName}-trades"],
+                "Permission": [
+                  "aoss:CreateCollectionItems",
+                  "aoss:DeleteCollectionItems",
+                  "aoss:UpdateCollectionItems",
+                  "aoss:DescribeCollectionItems"
+                ],
+                "ResourceType": "collection"
+              },
+              {
+                "Resource": ["index/*/*"],
+                "Permission": [
+                  "aoss:CreateIndex",
+                  "aoss:DeleteIndex",
+                  "aoss:UpdateIndex",
+                  "aoss:DescribeIndex",
+                  "aoss:ReadDocument",
+                  "aoss:WriteDocument"
+                ],
+                "ResourceType": "index"
+              }
+            ],
+            "Principal": [
+              "${LambdaConsumerRole.Arn}",
+              "arn:aws:iam::${AWS::AccountId}:root"
+            ]
+          }
+        ]
+
+  OpenSearchCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OpenSearchEncryptionPolicy
+      - OpenSearchNetworkPolicy
+      - OpenSearchAccessPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-trades'
+      Type: SEARCH
+      Description: Trades de ADRs brasileiros vindo de MSK e Kinesis
+
+  # ──────────────────────────────────────────────────────────────
+  # IAM Role do Lambda Consumer (compartilhada)
+  # ──────────────────────────────────────────────────────────────
+
+  LambdaConsumerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-consumer-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Necessario para Lambda em VPC (ENIs)
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        # Para MSK trigger
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaMSKExecutionRole
+        # Para Kinesis trigger
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaKinesisExecutionRole
+      Policies:
+        - PolicyName: opensearch-write
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                  - aoss:DashboardsAccessAll
+                Resource: '*'
+
+  # ──────────────────────────────────────────────────────────────
+  # Lambda Consumer MSK -> OpenSearch
+  # ──────────────────────────────────────────────────────────────
+
+  ConsumerMskFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-consumer-msk'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LambdaConsumerRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      Architectures: [arm64]
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetA
+          - !Ref PrivateSubnetB
+        SecurityGroupIds:
+          - !Ref ClientSecurityGroup
+      Environment:
+        Variables:
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          INDEX_NAME: trades-msk
+          SOURCE: msk
+      Code:
+        ZipFile: |
+          import os, json, base64, boto3
+          from datetime import datetime
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import urlparse
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+
+          ENDPOINT = os.environ['OPENSEARCH_ENDPOINT'].rstrip('/')
+          INDEX = os.environ['INDEX_NAME']
+          SOURCE = os.environ['SOURCE']
+          REGION = os.environ.get('AWS_REGION', 'us-east-1')
+
+          session = boto3.Session()
+          credentials = session.get_credentials()
+
+          def signed_request(method, url, body):
+              body_bytes = body.encode('utf-8')
+              req = AWSRequest(
+                  method=method,
+                  url=url,
+                  data=body_bytes,
+                  headers={
+                      'Content-Type': 'application/json',
+                      'Host': urlparse(url).netloc
+                  }
+              )
+              SigV4Auth(credentials.get_frozen_credentials(), 'aoss', REGION).add_auth(req)
+              prep = req.prepare()
+              http_req = Request(prep.url, data=body_bytes, method=method, headers=dict(prep.headers))
+              try:
+                  return urlopen(http_req, timeout=10).read().decode('utf-8')
+              except HTTPError as e:
+                  print('OpenSearch HTTP Error:', e.code)
+                  print('OpenSearch Error Body:', e.read().decode('utf-8'))
+                  raise
+
+          def handler(event, context):
+              count = 0
+              for partition_key, records in event.get('records', {}).items():
+                  for record in records:
+                      payload = base64.b64decode(record['value']).decode('utf-8')
+                      trade = json.loads(payload)
+                      trade['stream_source'] = SOURCE
+                      trade['ingested_at'] = datetime.utcnow().isoformat()
+                      trade['kafka_partition_key'] = partition_key
+                      url = f"{ENDPOINT}/{INDEX}/_doc"
+                      signed_request('POST', url, json.dumps(trade))
+                      count += 1
+              print(json.dumps({'processed': count, 'indexed': count, 'index': INDEX}))
+              return {'processed': count, 'indexed': count}
+
+  # ──────────────────────────────────────────────────────────────
+  # Lambda Consumer Kinesis -> OpenSearch
+  # ──────────────────────────────────────────────────────────────
+
+  ConsumerKinesisFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-consumer-kinesis'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LambdaConsumerRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      Architectures: [arm64]
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetA
+          - !Ref PrivateSubnetB
+        SecurityGroupIds:
+          - !Ref ClientSecurityGroup
+      Environment:
+        Variables:
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          INDEX_NAME: trades-kinesis
+          SOURCE: kinesis
+      Code:
+        ZipFile: |
+          import os, json, base64, boto3
+          from datetime import datetime
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import urlparse
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+
+          ENDPOINT = os.environ['OPENSEARCH_ENDPOINT'].rstrip('/')
+          INDEX = os.environ['INDEX_NAME']
+          SOURCE = os.environ['SOURCE']
+          REGION = os.environ.get('AWS_REGION', 'us-east-1')
+
+          session = boto3.Session()
+          credentials = session.get_credentials()
+
+          def signed_request(method, url, body):
+              body_bytes = body.encode('utf-8')
+              req = AWSRequest(
+                  method=method,
+                  url=url,
+                  data=body_bytes,
+                  headers={
+                      'Content-Type': 'application/json',
+                      'Host': urlparse(url).netloc
+                  }
+              )
+              SigV4Auth(credentials.get_frozen_credentials(), 'aoss', REGION).add_auth(req)
+              prep = req.prepare()
+              http_req = Request(prep.url, data=body_bytes, method=method, headers=dict(prep.headers))
+              try:
+                  return urlopen(http_req, timeout=10).read().decode('utf-8')
+              except HTTPError as e:
+                  print('OpenSearch HTTP Error:', e.code)
+                  print('OpenSearch Error Body:', e.read().decode('utf-8'))
+                  raise
+
+          def handler(event, context):
+              count = 0
+              for record in event.get('Records', []):
+                  payload = base64.b64decode(record['kinesis']['data']).decode('utf-8')
+                  trade = json.loads(payload)
+                  trade['stream_source'] = SOURCE
+                  trade['ingested_at'] = datetime.utcnow().isoformat()
+                  trade['kinesis_arrival_timestamp'] = record['kinesis']['approximateArrivalTimestamp']
+                  url = f"{ENDPOINT}/{INDEX}/_doc"
+                  signed_request('POST', url, json.dumps(trade))
+                  count += 1
+              print(json.dumps({'processed': count, 'indexed': count, 'index': INDEX}))
+              return {'processed': count, 'indexed': count}
+
+  # Trigger Kinesis -> Lambda
+  KinesisTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt KinesisStream.Arn
+      FunctionName: !GetAtt ConsumerKinesisFunction.Arn
+      StartingPosition: LATEST
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 5
+
+  # MSK trigger criado via Custom Resource (precisa do topico existir)
+  # Para a demo, o Producer cria o topico ao subir e depois adicionamos
+  # o trigger via comando CLI no passo a passo.
+
+  # ──────────────────────────────────────────────────────────────
+  # ECS Fargate - Producer (WebSocket Finnhub -> MSK + Kinesis)
+  # ──────────────────────────────────────────────────────────────
+
+  ProducerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${ProjectName}-producer'
+      RetentionInDays: 7
+
+  ProducerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref FinnhubSecret
+
+  ProducerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-producer-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: msk-and-kinesis-write
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # MSK control plane - usado pelo Producer para descobrir o bootstrap broker
+              - Effect: Allow
+                Action:
+                  - kafka:ListClustersV2
+                  - kafka:GetBootstrapBrokers
+                  - kafka:DescribeClusterV2
+                Resource: '*'
+
+              # MSK Serverless data plane - IAM auth no cluster
+              - Effect: Allow
+                Action:
+                  - kafka-cluster:Connect
+                  - kafka-cluster:DescribeCluster
+                  - kafka-cluster:AlterCluster
+                Resource: !Ref MskCluster
+
+              # MSK Serverless data plane - topicos
+              # ARN correto: topic/<cluster-name>/<cluster-uuid>/<topic-name>
+              - Effect: Allow
+                Action:
+                  - kafka-cluster:CreateTopic
+                  - kafka-cluster:DescribeTopic
+                  - kafka-cluster:WriteData
+                  - kafka-cluster:ReadData
+                Resource: !Sub 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:topic/${ProjectName}-msk/*/*'
+
+              # MSK Serverless data plane - consumer groups
+              # ARN correto: group/<cluster-name>/<cluster-uuid>/<group-name>
+              - Effect: Allow
+                Action:
+                  - kafka-cluster:AlterGroup
+                  - kafka-cluster:DescribeGroup
+                Resource: !Sub 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:group/${ProjectName}-msk/*/*'
+
+              # Kinesis
+              - Effect: Allow
+                Action:
+                  - kinesis:PutRecord
+                  - kinesis:PutRecords
+                  - kinesis:DescribeStream
+                Resource: !GetAtt KinesisStream.Arn
+
+              # Secret
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref FinnhubSecret
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${ProjectName}-cluster'
+
+  ProducerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-producer'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'        # 0.25 vCPU - menor possivel
+      Memory: '512'     # 0.5 GB - menor possivel
+      RuntimePlatform:
+        CpuArchitecture: ARM64   # Graviton, mais barato
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ProducerExecutionRole.Arn
+      TaskRoleArn: !GetAtt ProducerTaskRole.Arn
+      ContainerDefinitions:
+        - Name: producer
+          # Imagem publica oficial Python 3.12 ARM64
+          Image: public.ecr.aws/docker/library/python:3.12-slim
+          Essential: true
+          Environment:
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: MSK_BOOTSTRAP
+              # MSK Serverless retorna o bootstrap server via DescribeCluster
+              # No CFN nao temos isso direto - usamos discovery dinamica
+              Value: !Sub '${ProjectName}-msk'
+            - Name: KINESIS_STREAM
+              Value: !Ref KinesisStream
+            - Name: FINNHUB_SECRET_NAME
+              Value: !Ref FinnhubSecret
+            - Name: TICKERS
+              Value: !Ref TickersToTrack
+            - Name: KAFKA_TOPIC
+              Value: trades
+          # O codigo do Producer e baixado do S3 e executado no startup
+          # (alternativa pratica a buildar imagem ECR no template)
+          Command:
+            - /bin/sh
+            - -c
+            - |
+              pip install --no-cache-dir boto3 confluent-kafka aws-msk-iam-sasl-signer-python websocket-client > /dev/null 2>&1
+              cat > /tmp/producer.py <<'PYEOF'
+              import os, json, time, ssl, socket, boto3
+              from websocket import WebSocketApp
+              from confluent_kafka import Producer
+              from confluent_kafka.admin import AdminClient, NewTopic
+              from aws_msk_iam_sasl_signer import MSKAuthTokenProvider
+
+              REGION = os.environ['AWS_REGION']
+              CLUSTER_NAME = os.environ['MSK_BOOTSTRAP']
+              KINESIS = os.environ['KINESIS_STREAM']
+              SECRET_NAME = os.environ['FINNHUB_SECRET_NAME']
+              TICKERS = [t.strip() for t in os.environ['TICKERS'].split(',') if t.strip()]
+              TOPIC = os.environ['KAFKA_TOPIC']
+
+              def log(msg):
+                  print(msg, flush=True)
+
+              # 1) Pegar API key do Secrets Manager
+              sm = boto3.client('secretsmanager', region_name=REGION)
+              api_key = json.loads(sm.get_secret_value(SecretId=SECRET_NAME)['SecretString'])['api_key']
+
+              # 2) Descobrir bootstrap brokers via API MSK
+              kafka_api = boto3.client('kafka', region_name=REGION)
+              clusters = kafka_api.list_clusters_v2(ClusterNameFilter=CLUSTER_NAME).get('ClusterInfoList', [])
+              cluster = next((c for c in clusters if c['ClusterName'] == CLUSTER_NAME), None)
+              if not cluster:
+                  raise RuntimeError(f"Cluster MSK nao encontrado: {CLUSTER_NAME}")
+              bootstrap = kafka_api.get_bootstrap_brokers(
+                  ClusterArn=cluster['ClusterArn']
+              )['BootstrapBrokerStringSaslIam']
+              log(f"Bootstrap: {bootstrap}")
+
+              # 3) Teste simples de conectividade TCP para diagnostico rapido
+              for broker in bootstrap.split(','):
+                  host, port = broker.split(':')
+                  try:
+                      with socket.create_connection((host, int(port)), timeout=10):
+                          log(f"TCP OK: {broker}")
+                  except Exception as e:
+                      raise RuntimeError(f"Falha TCP para {broker}: {e}")
+
+              # 4) OAuth callback para MSK IAM Auth com confluent-kafka/librdkafka
+              def oauth_cb(oauth_config):
+                  token, expiry_ms = MSKAuthTokenProvider.generate_auth_token(REGION)
+                  # confluent-kafka espera expiry em segundos desde epoch
+                  return token, expiry_ms / 1000
+
+              kafka_config = {
+                  'bootstrap.servers': bootstrap,
+                  'security.protocol': 'SASL_SSL',
+                  'sasl.mechanisms': 'OAUTHBEARER',
+                  'oauth_cb': oauth_cb,
+                  'client.id': 'capivara-capital-producer',
+                  'socket.timeout.ms': 30000,
+                  'message.timeout.ms': 60000,
+                  'request.timeout.ms': 30000,
+                  'retries': 5,
+              }
+
+              # 5) Criar o topico explicitamente antes de produzir
+              admin = AdminClient(kafka_config)
+              try:
+                  fs = admin.create_topics([NewTopic(TOPIC, num_partitions=2, replication_factor=3)])
+                  for topic, f in fs.items():
+                      try:
+                          f.result(timeout=30)
+                          log(f"Topico '{topic}' criado no MSK")
+                      except Exception as e:
+                          if 'already exists' in str(e).lower() or 'topic_already_exists' in str(e).lower():
+                              log(f"Topico '{topic}' ja existe")
+                          else:
+                              raise
+              except Exception as e:
+                  log(f"Aviso ao criar topico: {e}")
+
+              producer = Producer(kafka_config)
+
+              def delivery_report(err, msg):
+                  if err is not None:
+                      log(f"Erro delivery MSK: {err}")
+
+              # 6) Mensagem inicial para validar metadata + write
+              producer.produce(TOPIC, key='init', value=json.dumps({'init': True}), callback=delivery_report)
+              producer.flush(30)
+              log(f"Topico '{TOPIC}' inicializado no MSK")
+
+              # 7) Cliente Kinesis
+              kinesis = boto3.client('kinesis', region_name=REGION)
+
+              # 8) WebSocket Finnhub
+              def on_message(ws, message):
+                  data = json.loads(message)
+                  if data.get('type') != 'trade':
+                      return
+                  for trade in data.get('data', []):
+                      record = {
+                          'symbol': trade['s'],
+                          'price': trade['p'],
+                          'volume': trade['v'],
+                          'timestamp': trade['t'],
+                      }
+                      try:
+                          producer.produce(
+                              TOPIC,
+                              key=record['symbol'],
+                              value=json.dumps(record),
+                              callback=delivery_report,
+                          )
+                          producer.poll(0)
+                      except Exception as e:
+                          log(f"Erro MSK: {e}")
+                      try:
+                          kinesis.put_record(
+                              StreamName=KINESIS,
+                              Data=json.dumps(record),
+                              PartitionKey=record['symbol'],
+                          )
+                      except Exception as e:
+                          log(f"Erro Kinesis: {e}")
+                      log(f"{record['symbol']} ${record['price']} vol={record['volume']}")
+
+              def on_open(ws):
+                  for ticker in TICKERS:
+                      ws.send(json.dumps({'type': 'subscribe', 'symbol': ticker}))
+                  log(f"Subscrito a {TICKERS}")
+
+              def on_error(ws, err):
+                  log(f"WS error: {err}")
+
+              def on_close(ws, code, reason):
+                  log(f"WS closed: code={code} reason={reason}")
+
+              while True:
+                  ws = WebSocketApp(
+                      f'wss://ws.finnhub.io?token={api_key}',
+                      on_message=on_message,
+                      on_open=on_open,
+                      on_error=on_error,
+                      on_close=on_close,
+                  )
+                  ws.run_forever(sslopt={'cert_reqs': ssl.CERT_REQUIRED})
+                  log('WebSocket desconectado. Tentando reconectar em 10s...')
+                  time.sleep(10)
+              PYEOF
+              python /tmp/producer.py
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ProducerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: producer
+
+  ProducerService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - NatGateway
+      - PrivateRoute
+    Properties:
+      ServiceName: !Sub '${ProjectName}-producer'
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref ProducerTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets:
+            - !Ref PrivateSubnetA
+            - !Ref PrivateSubnetB
+          SecurityGroups:
+            - !Ref ClientSecurityGroup
+          AssignPublicIp: DISABLED
+
+Outputs:
+
+  MskClusterArn:
+    Description: ARN do cluster MSK Serverless
+    Value: !Ref MskCluster
+
+  KinesisStreamName:
+    Description: Nome do stream Kinesis
+    Value: !Ref KinesisStream
+
+  OpenSearchEndpoint:
+    Description: Endpoint da colecao OpenSearch Serverless
+    Value: !GetAtt OpenSearchCollection.CollectionEndpoint
+
+  OpenSearchDashboard:
+    Description: URL do OpenSearch Dashboards (acesse pelo console)
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/aos/home?region=${AWS::Region}#opensearch/collections'
+
+  ConsumerMskFunctionArn:
+    Description: ARN do Lambda consumer MSK (use no comando manual de criar trigger)
+    Value: !GetAtt ConsumerMskFunction.Arn
+
+  CreateMskTriggerCommand:
+    Description: >
+      Comando para criar manualmente o trigger MSK -> Lambda (apos o topico existir).
+      O topico 'trades' e criado pelo ECS Producer no startup, depois rode este comando.
+    Value: !Sub |
+      aws lambda create-event-source-mapping \
+        --function-name ${ConsumerMskFunction} \
+        --event-source-arn ${MskCluster} \
+        --topics trades \
+        --starting-position LATEST \
+        --batch-size 100
+
+  ValidationCommands:
+    Description: Comandos para validar que esta tudo funcionando
+    Value: !Sub |
+      # 1. Ver logs do producer
+      aws logs tail ${ProducerLogGroup} --follow --region ${AWS::Region}
+      # 2. Ver invocacoes do consumer Kinesis
+      aws lambda get-function --function-name ${ConsumerKinesisFunction} --region ${AWS::Region}
+      # 3. URL do OpenSearch Dashboards
+      echo "Acesse: https://${AWS::Region}.console.aws.amazon.com/aos/home"
